@@ -1,0 +1,448 @@
+-- ===============================
+-- INVENTORY + WEB BACKEND TRACKER 
+-- ===============================
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local LocalPlayer = Players.LocalPlayer
+
+-- ===============================
+-- SETUP & DATA ACCESS
+-- ===============================
+local Client = require(ReplicatedStorage.Packages.Replion).Client
+local playerData = Client:WaitReplion("Data")
+
+-- Config (Set di getgenv() via executor)
+local BACKEND_URL = getgenv().backendUrl or "https://your-vercel-app.vercel.app/api/fish-stats"  -- Ganti dengan URL Vercel kamu
+local API_KEY = getgenv().apiKey or "your-secret-key"  -- Sama dengan backend
+local LOOP_INTERVAL = getgenv().loopsendinterval or 300  -- Detik (default 5 menit)
+
+-- AFK Time Tracker
+local startTime = tick()
+local afkTime = 0
+
+print("✅ Web Tracker Script loaded successfully!")
+print("Backend URL: " .. BACKEND_URL)
+print("API Key: " .. (API_KEY ~= "your-secret-key" and "Set" or "Not set"))
+print("Loop Interval: " .. LOOP_INTERVAL .. " seconds")
+
+-- ===============================
+-- UTILITY
+-- ===============================
+local function getItemData(id)
+    local Items = ReplicatedStorage.Items
+    for _, item in pairs(Items:GetChildren()) do
+        if item:IsA("ModuleScript") then
+            local ok, data = pcall(require, item)
+            if ok and data.Data and data.Data.Id == id then
+                return data
+            end
+        end
+    end
+    return nil
+end
+
+local function getVariantData(variantName)
+    local Variants = ReplicatedStorage:FindFirstChild("Variants")
+    if not Variants then return nil end
+    local variant = Variants:FindFirstChild(variantName)
+    if variant and variant:IsA("ModuleScript") then
+        local ok, data = pcall(require, variant)
+        return ok and data or nil
+    end
+    return nil
+end
+
+local function getEnchantData(enchantId)
+    local Enchants = ReplicatedStorage:FindFirstChild("Enchants")
+    if not Enchants then return nil end
+    for _, enchant in pairs(Enchants:GetChildren()) do
+        if enchant:IsA("ModuleScript") then
+            local ok, data = pcall(require, enchant)
+            if ok and data.Data and data.Data.Id == enchantId then
+                return data
+            end
+        end
+    end
+    return nil
+end
+
+local function formatNumber(num)
+    if num >= 1000000000 then
+        return string.format("%.2fB", num / 1000000000)
+    elseif num >= 1000000 then
+        return string.format("%.2fM", num / 1000000)
+    elseif num >= 1000 then
+        return string.format("%.2fK", num / 1000)
+    end
+    return tostring(math.floor(num))
+end
+
+-- ===============================
+-- GET FRESH DATA FUNCTION
+-- ===============================
+local function getFreshData()
+    -- Ambil data terbaru langsung dari Replion
+    local freshInventoryData = playerData:Get("Inventory")
+    local freshEquippedItems = playerData:Get("EquippedItems")
+    local freshReplionData = playerData:Get()
+    
+    return freshInventoryData, freshEquippedItems, freshReplionData
+end
+
+-- ===============================
+-- PLAYER INFO
+-- ===============================
+local function getPlayerData(replionData)
+    local coins = replionData.Coins or 0
+    local level = replionData.Level or 0
+    local xp = replionData.XP or 0
+    local xpRequired = replionData.XPRequired or 6568
+    local masteryCount = 0
+
+    if type(replionData.CaughtFishMastery) == "table" then
+        for _ in pairs(replionData.CaughtFishMastery) do
+            masteryCount += 1
+        end
+    end
+
+    return {
+        Name = LocalPlayer.DisplayName or LocalPlayer.Name,
+        Level = level,
+        XP = xp,
+        XPRequired = xpRequired,
+        Coins = coins,
+        MasteryTypes = masteryCount,
+        UserId = LocalPlayer.UserId
+    }
+end
+
+-- ===============================
+-- EQUIPPED ITEMS FROM EQUIPPEDITEMS DATA
+-- ===============================
+local function getEquippedItems(inventoryData, equippedItems)
+    local equipped = {}
+    
+    if equippedItems then
+        -- Cari rod yang equipped
+        local rodSources = {inventoryData.Rods or {}, inventoryData.Items or {}, inventoryData["Fishing Rods"] or {}}
+        
+        for _, source in pairs(rodSources) do
+            for _, item in pairs(source) do
+                if type(item) == "table" and item.Id then
+                    local data = getItemData(item.Id)
+                    if data and data.Data and data.Data.Type == "Fishing Rods" then
+                        local isEquipped = false
+                        for _, equippedUUID in pairs(equippedItems) do
+                            if equippedUUID == item.UUID then
+                                isEquipped = true
+                                break
+                            end
+                        end
+                        if isEquipped then
+                            -- Cek enchant pada rod
+                            local enchantName = nil
+                            if item.Metadata and item.Metadata.EnchantId then
+                                local enchantData = getEnchantData(item.Metadata.EnchantId)
+                                if enchantData then
+                                    enchantName = enchantData.Data.Name
+                                end
+                            end
+                            
+                            equipped.Rod = {
+                                Name = data.Data.Name,
+                                Type = data.Data.Type,
+                                Enchant = enchantName
+                            }
+                            break
+                        end
+                    end
+                end
+            end
+            if equipped.Rod then break end
+        end
+        
+        -- Cari bait yang equipped dari Items
+        local itemSources = {inventoryData.Items or {}}
+        for _, source in pairs(itemSources) do
+            for _, item in pairs(source) do
+                if type(item) == "table" and item.Id then
+                    local data = getItemData(item.Id)
+                    if data and data.Data and data.Data.Type == "Bait" then
+                        local isEquipped = false
+                        for _, equippedUUID in pairs(equippedItems) do
+                            if equippedUUID == item.UUID then
+                                isEquipped = true
+                                break
+                            end
+                        end
+                        if isEquipped then
+                            equipped.Bait = {
+                                Name = data.Data.Name,
+                                Type = data.Data.Type
+                            }
+                            break
+                        end
+                    end
+                end
+            end
+            if equipped.Bait then break end
+        end
+    end
+    
+    return equipped
+end
+
+-- ===============================
+-- FULL RODS & BAITS LIST (Untuk Backend)
+-- ===============================
+local function getRodsAndBaits(inventoryData)
+    local rods = {}
+    local baits = {}
+    
+    -- Rods dari inventoryData.Rods atau Fishing Rods
+    local rodSources = {inventoryData.Rods or {}, inventoryData["Fishing Rods"] or {}, inventoryData.Items or {}}
+    for _, source in pairs(rodSources) do
+        for _, item in pairs(source) do
+            if type(item) == "table" and item.Id then
+                local data = getItemData(item.Id)
+                if data and data.Data and data.Data.Type == "Fishing Rods" then
+                    table.insert(rods, data.Data.Name)
+                end
+            end
+        end
+    end
+    
+    -- Baits dari Items (Type=="Bait")
+    if inventoryData.Items then
+        for _, item in pairs(inventoryData.Items) do
+            if type(item) == "table" and item.Id then
+                local data = getItemData(item.Id)
+                if data and data.Data and data.Data.Type == "Bait" then
+                    table.insert(baits, data.Data.Name)
+                end
+            end
+        end
+    end
+    
+    return rods, baits
+end
+
+-- ===============================
+-- INVENTORY SUMMARY (Fish Only untuk Value)
+-- ===============================
+local function processInventorySummary(inventoryData)
+    local fishSummary = {}
+    local enchantStoneCount = 0
+    local totalValue = 0
+    local highestValueFish = {Name = "None", Price = 0}
+    local sources = {inventoryData.Items or {}, inventoryData.Fish or {}, inventoryData.Fishes or {}}
+
+    for _, source in pairs(sources) do
+        for slot, item in pairs(source) do
+            if type(item) == "table" and item.Id then
+                local data = getItemData(item.Id)
+                if data and data.Data then
+                    local name = data.Data.Name
+                    local typeName = data.Data.Type or "Unknown"
+
+                    -- Hitung Enchant Stones (tidak dihitung harga)
+                    if string.find(name, "Enchant Stone") then
+                        enchantStoneCount += 1
+                        continue
+                    end
+
+                    -- Skip Fishing Rods dan item non-fish
+                    if typeName == "Fishing Rods" or typeName == "Bait" then
+                        continue
+                    end
+
+                    -- Hitung harga fish saja
+                    local basePrice = data.SellPrice or 0
+                    local finalPrice = basePrice
+                    local rarity = "Common"
+                    local weight = 0
+                    
+                    -- Cek variant untuk multiplier dan rarity
+                    if item.Metadata and item.Metadata.VariantId then
+                        local variantData = getVariantData(item.Metadata.VariantId)
+                        if variantData then
+                            if variantData.SellMultiplier then
+                                finalPrice = basePrice * variantData.SellMultiplier
+                            end
+                            if variantData.Rarity then
+                                rarity = variantData.Rarity
+                            end
+                        end
+                    end
+                    
+                    -- Cek weight dari metadata
+                    if item.Metadata and item.Metadata.Weight then
+                        weight = item.Metadata.Weight
+                    end
+
+                    totalValue = totalValue + finalPrice
+                    
+                    -- Update highest value fish
+                    if finalPrice > highestValueFish.Price then
+                        highestValueFish = {Name = name, Price = finalPrice}
+                    end
+                    
+                    -- Group fish by name + rarity (untuk summary)
+                    local fishKey = name .. " (" .. rarity .. ")"
+                    
+                    if not fishSummary[fishKey] then
+                        fishSummary[fishKey] = {
+                            count = 0,
+                            totalWeight = 0,
+                            rarity = rarity,
+                            valuePerItem = finalPrice  -- Value per fish untuk backend
+                        }
+                    end
+                    fishSummary[fishKey].count += 1
+                    fishSummary[fishKey].totalWeight += weight
+                end
+            end
+        end
+    end
+
+    return fishSummary, enchantStoneCount, totalValue, highestValueFish
+end
+
+-- ===============================
+-- WEB BACKEND SENDER (Ganti Webhook)
+-- ===============================
+local function sendToBackend(data)
+    if BACKEND_URL == "https://your-vercel-app.vercel.app/api/fish-stats" then
+        warn("❌ Backend URL not set! Set getgenv().backendUrl")
+        return false
+    end
+
+    local fullData = {
+        username = data.username,
+        userId = data.userId,
+        totalValue = data.totalValue,
+        fishInventory = data.fishInventory,  -- Array untuk backend
+        rods = data.rods,
+        baits = data.baits,
+        afkTime = data.afkTime,
+        apiKey = API_KEY,
+        -- Tambahan fields
+        coins = data.coins,
+        level = data.level,
+        xp = data.xp,
+        xpRequired = data.xpRequired,
+        masteryTypes = data.masteryTypes,
+        equipped = data.equipped,
+        highestValueFish = data.highestValueFish,
+        enchantStoneCount = data.enchantStoneCount
+    }
+    
+    local success, response = pcall(function()
+        return HttpService:PostAsync(BACKEND_URL, HttpService:JSONEncode(fullData), Enum.HttpContentType.ApplicationJson)
+    end)
+
+    if success then
+        print("✅ Data sent to backend: " .. response)
+        return true
+    else
+        warn("❌ Failed to send to backend: " .. tostring(response))
+        return false
+    end
+end
+
+-- ===============================
+-- MAIN PROCESS FUNCTION
+-- ===============================
+local function processAndSend()
+    local success, errorMsg = pcall(function()
+        -- AMBIL DATA TERBARU SEBELUM PROSES
+        local inventoryData, equippedItems, replionData = getFreshData()
+        
+        local playerInfo = getPlayerData(replionData)
+        local equipped = getEquippedItems(inventoryData, equippedItems)
+        local rods, baits = getRodsAndBaits(inventoryData)
+        local fishSummary, enchantStoneCount, totalValue, highestValueFish = processInventorySummary(inventoryData)
+        
+        -- Update AFK Time (increment sejak last send, approx LOOP_INTERVAL)
+        afkTime = afkTime + LOOP_INTERVAL
+
+        -- Convert fishSummary ke array untuk backend (fishInventory)
+        local fishInventory = {}
+        for fishKey, summary in pairs(fishSummary) do
+            local nameRarity = string.match(fishKey, "(.+) %((.+)%)")  -- Parse name dan rarity
+            local name = nameRarity or fishKey
+            local rarity = summary.rarity
+            table.insert(fishInventory, {
+                name = name,
+                rarity = rarity,
+                quantity = summary.count,
+                value = summary.valuePerItem  -- Value per item
+            })
+        end
+
+        -- Debug
+        print("🪙 Raw Coins Data:", replionData.Coins)
+        print("🪙 Formatted Coins:", formatNumber(playerInfo.Coins))
+
+        -- Prepare data untuk backend
+        local backendData = {
+            username = playerInfo.Name,
+            userId = playerInfo.UserId,
+            totalValue = totalValue,
+            fishInventory = fishInventory,
+            rods = rods,
+            baits = baits,
+            afkTime = afkTime,
+            coins = playerInfo.Coins,
+            level = playerInfo.Level,
+            xp = playerInfo.XP,
+            xpRequired = playerInfo.XPRequired,
+            masteryTypes = playerInfo.MasteryTypes,
+            equipped = equipped,  -- {Rod = {Name, Type, Enchant}, Bait = {Name, Type}}
+            highestValueFish = highestValueFish,
+            enchantStoneCount = enchantStoneCount
+        }
+
+        -- Send to backend
+        local sendSuccess = sendToBackend(backendData)
+        if sendSuccess then
+            print("✅ Data sent to Web Backend - " .. os.date("%X"))
+        end
+        
+    end)
+    
+    if not success then
+        warn("❌ Error in processAndSend: " .. tostring(errorMsg))
+    end
+end
+
+-- ===============================
+-- AUTO LOOP FUNCTION
+-- ===============================
+local function startAutoLoop()
+    print("🔄 Starting auto-send loop every " .. LOOP_INTERVAL .. " seconds...")
+    
+    while true do
+        local success, errorMsg = pcall(processAndSend)
+        if not success then
+            warn("❌ Error in auto loop: " .. tostring(errorMsg))
+        end
+        
+        -- Tunggu interval
+        for i = LOOP_INTERVAL, 1, -1 do
+            wait(1)
+        end
+    end
+end
+
+-- ===============================
+-- EXECUTE
+-- ===============================
+-- Kirim sekali saat start (optional, setelah wait load)
+wait(5)  -- Tunggu Replion load
+processAndSend()
+
+-- Mulai loop otomatis
+startAutoLoop()
